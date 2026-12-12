@@ -21,6 +21,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -32,6 +33,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Vateron-Media/XC_VM_Fanout/internal/clockfix"
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/config"
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/defaults"
 	"github.com/Vateron-Media/XC_VM_Fanout/internal/dlog"
@@ -114,6 +116,12 @@ type Stream struct {
 	// sourcePath is the route the puller last settled on (puller.Path*), written
 	// from the pull goroutine and read by the snapshot, so it is atomic.
 	sourcePath atomic.Value
+
+	// clock repairs a source's wrong timestamps before they reach the ring
+	// (internal/clockfix); clockMu orders producers, which are one at a time in
+	// practice but may overlap while one reconnects. Reset at every new producer.
+	clockMu sync.Mutex
+	clock   *clockfix.Fixer
 
 	lastData atomic.Int64 // UnixNano of the last non-empty Publish (0 = never); off-air signal
 	// publishedBytes counts everything fed into the fan-out, so the stream's
@@ -420,6 +428,7 @@ func (s *Stream) startIngestLocked(sockPath string, chunk int) error {
 				continue
 			}
 			dlog.Logf("ingest", "id=%s producer connected on %s", s.id, sockPath)
+			s.resetClock()
 			go func(c net.Conn) {
 				defer s.removeIngestConn(c)
 				defer c.Close()
@@ -512,6 +521,7 @@ func (s *Stream) ownsIngestSock() bool {
 // into the single TS cache HLS is cut from) and records data liveness (for
 // off-air detection via status()).
 func (s *Stream) Publish(chunk []byte) {
+	s.repairClock(chunk)
 	if len(chunk) > 0 {
 		now := time.Now()
 		s.lastData.Store(now.UnixNano())
@@ -519,6 +529,39 @@ func (s *Stream) Publish(chunk []byte) {
 		s.noteRate(total-int64(len(chunk)), now)
 	}
 	s.Hub.Publish(chunk)
+}
+
+// repairClock runs every packet of chunk through the stream's clock repair,
+// in place, before the chunk is copied into the ring.
+func (s *Stream) repairClock(chunk []byte) {
+	mode := defaults.CfgClockRepair
+	if s.mgr != nil {
+		mode = s.mgr.clockMode()
+	}
+	s.clockMu.Lock()
+	defer s.clockMu.Unlock()
+	if mode == "off" {
+		s.clock = nil
+		return
+	}
+	if s.clock == nil || s.clock.Mode() != mode {
+		id := s.id
+		s.clock = clockfix.New(mode, func(format string, a ...any) {
+			log.Printf("clock: id=%s "+format, append([]any{id}, a...)...)
+		})
+	}
+	for i := 0; i+188 <= len(chunk); i += 188 {
+		s.clock.Process(chunk[i : i+188])
+	}
+}
+
+// resetClock forgets the clock measurement: a new producer, perhaps another source.
+func (s *Stream) resetClock() {
+	s.clockMu.Lock()
+	if s.clock != nil {
+		s.clock.Reset()
+	}
+	s.clockMu.Unlock()
 }
 
 // rateSample is one reading of publishedBytes and the wall time it was taken at.
@@ -683,6 +726,7 @@ func (s *Stream) startLocked() {
 	// configured but every stream is on ffmpeg" is otherwise invisible.
 	cfg.OnPath = s.setSourcePath
 	dlog.Logf("stream", "id=%s puller starting (refs=%d)", s.id, s.refs)
+	s.resetClock()
 	go puller.Run(ctx, cfg, chunk, s.Publish)
 }
 
@@ -961,6 +1005,15 @@ type Manager struct {
 	defaultChunk   int
 	sourceInsecure atomic.Bool  // default for puller.Source.Insecure on registered sources
 	sourceBackend  atomic.Value // string: how a non-mp2t source becomes MPEG-TS
+	clockRepair    atomic.Value // string: auto, off, always (internal/clockfix)
+}
+
+// clockMode is the node's clock repair mode.
+func (m *Manager) clockMode() string {
+	if v, ok := m.clockRepair.Load().(string); ok && v != "" {
+		return v
+	}
+	return defaults.CfgClockRepair
 }
 
 // SetSourceInsecure sets whether pull sources skip upstream TLS verification
@@ -1005,6 +1058,7 @@ func NewManager(maxGOP int, maxPrebufMS int64, hlsTarget float64, hlsWindow int,
 	m.writeTimeout.Store(int64(defaultWriteTimeout))
 	m.sourceInsecure.Store(true)
 	m.sourceBackend.Store(defaults.CfgSourceBackend)
+	m.clockRepair.Store(defaults.CfgClockRepair)
 	m.idleBufferGraceNS.Store(int64(time.Duration(defaults.CfgIdleBufferGraceSec) * time.Second))
 	m.idleBufferRatioBits.Store(math.Float64bits(defaults.CfgIdleBufferRatio))
 	m.viewerIdleNS.Store(int64(time.Duration(defaults.CfgViewerIdleTimeoutSec) * time.Second))
@@ -1055,6 +1109,7 @@ func (m *Manager) ApplyConfig(v config.Values) {
 	m.writeTimeout.Store(int64(time.Duration(v.WriteTimeoutSec) * time.Second))
 	m.sourceInsecure.Store(v.SourceInsecure)
 	m.sourceBackend.Store(v.SourceBackend)
+	m.clockRepair.Store(v.ClockRepair)
 	m.superviseOn.Store(v.Supervise)
 	m.idleBufferGraceNS.Store(int64(time.Duration(v.IdleBufferGraceSec) * time.Second))
 	m.idleBufferRatioBits.Store(math.Float64bits(v.IdleBufferRatio))
@@ -1653,6 +1708,13 @@ func (m *Manager) ControlHandler() http.Handler {
 	mux.HandleFunc("/monitors/state", m.serveMonitorStates)
 	mux.HandleFunc("/events", m.serveEvents)
 	mux.HandleFunc("/memory", m.serveMemory)
+	// Go's profiles (heap, goroutines, CPU), on the PHP-only control socket and
+	// nowhere else: what /memory cannot attribute, a heap profile can.
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	return mux
 }
 

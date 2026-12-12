@@ -196,6 +196,10 @@ const (
 	// ffmpeg processes, so an operator who knows the split should be able to say
 	// what this process may use instead of it inferring a share of the machine.
 	CfgMemLimitMB = 0
+	// CfgClockRepair: repair a source's wrong clock (internal/clockfix). "auto"
+	// touches only a clock plainly wrong on a steady rate for a minute, so a
+	// clean stream is never changed.
+	CfgClockRepair = "auto"
 )
 
 // ── Memory management (soft limit + idle-heap scavenge) ────────────────────

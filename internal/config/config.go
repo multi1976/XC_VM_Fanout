@@ -80,6 +80,10 @@ type Values struct {
 	// by the panel. Categories: boot, config, stream, puller, hls, viewer,
 	// ingest, ctl, signal, monitor, stats, buffer, reaper, mem.
 	DebugCats string `json:"debug_cats"`
+	// ClockRepair repairs a source whose timestamps run at the wrong speed or
+	// whose audio is far from the video (internal/clockfix): "auto" (default),
+	// "off", or "always". Applied to each stream at its next producer.
+	ClockRepair string `json:"clock_repair"`
 }
 
 // Defaults is the built-in fallback (see defaults.Cfg*): what the daemon writes
@@ -103,6 +107,7 @@ func Defaults() Values {
 		SourceBackend:        defaults.CfgSourceBackend,
 		Supervise:            defaults.CfgSupervise,
 		DebugCats:            defaults.CfgDebugCats,
+		ClockRepair:          defaults.CfgClockRepair,
 	}
 }
 
@@ -126,6 +131,7 @@ type file struct {
 	MemLimitMB           *int    `json:"mem_limit_mb"`
 	SourceBackend        *string `json:"source_backend"`
 	Supervise            *bool   `json:"supervise"`
+	ClockRepair          *string `json:"clock_repair"`
 }
 
 // Load reads path, returns the resolved (defaults-overlaid, clamped) values, and
@@ -218,6 +224,10 @@ func Load(path string) (Values, bool, error) {
 		v.Supervise = *f.Supervise
 	}
 	overlay(f.Supervise != nil)
+	if f.ClockRepair != nil {
+		v.ClockRepair = *f.ClockRepair
+	}
+	overlay(f.ClockRepair != nil)
 
 	v.clamp()
 
@@ -283,6 +293,12 @@ func (v *Values) clamp() {
 	case "auto", "ffmpeg", "native":
 	default:
 		v.SourceBackend = defaults.CfgSourceBackend
+	}
+	v.ClockRepair = strings.ToLower(strings.TrimSpace(v.ClockRepair))
+	switch v.ClockRepair {
+	case "auto", "off", "always":
+	default:
+		v.ClockRepair = defaults.CfgClockRepair
 	}
 	if v.IdleBufferRatio < 0.1 {
 		v.IdleBufferRatio = 0.1
